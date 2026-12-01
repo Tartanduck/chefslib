@@ -1,0 +1,3 @@
+soups and liquids,soups.jpg
+cakes,cakes.jpg
+breads,breads.jpg
