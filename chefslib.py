@@ -1,28 +1,38 @@
 import csv
+import hashlib
+import json
+import os
+from io import BytesIO, StringIO
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
 
 class RecipeLibrary:
 	COLORS = ("#e9a598", "#e8c66a", "#8ab6a0", "#9baed0", "#c49bc9")
-	ROOTDATA = r"C:\Users\rober\OneDrive\Documents\school\CSUSM\CS100\cheflib\data"
+	IMAGE_EXTENSIONS = (".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp")
+	ROOTDATA = Path(__file__).resolve().parent / "data"
 
 	def __init__(self, root):
 		self.root = root
 		self.root.title("Chef's Recipe Library")
 		self.root.geometry("820x600")
 		self.root.minsize(650, 450)
+		(self.ROOTDATA / "images").mkdir(parents=True, exist_ok=True)
 		self.categories = self.load_categories()
 		self.show_categories()
 
 	@classmethod
 	def load_categories(cls):
-		categories_file = Path(cls.ROOTDATA) / "categories.txt"
-		images_dir = Path(cls.ROOTDATA) / "images"
+		categories_file = cls.ROOTDATA / "categories.txt"
+		images_dir = cls.ROOTDATA / "images"
 		categories = []
+		if not categories_file.exists():
+			return categories
 		with categories_file.open(encoding="utf-8", newline="") as file:
 			for line_number, row in enumerate(csv.reader(file), start=1):
 				if not row or not any(field.strip() for field in row):
@@ -47,14 +57,13 @@ class RecipeLibrary:
 
 	@classmethod
 	def load_image_files(cls):
-		images_dir = Path(cls.ROOTDATA) / "images"
+		images_dir = cls.ROOTDATA / "images"
 		if not images_dir.is_dir():
 			raise FileNotFoundError(f"Image folder not found: {images_dir}")
-		extensions = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
 		return sorted(
 			(
 				image_path for image_path in images_dir.iterdir()
-				if image_path.is_file() and image_path.suffix.casefold() in extensions
+				if image_path.is_file() and image_path.suffix.casefold() in cls.IMAGE_EXTENSIONS
 			),
 			key=lambda image_path: image_path.name.casefold(),
 		)
@@ -70,30 +79,38 @@ class RecipeLibrary:
 			raise ValueError(f"Invalid recipe file: {recipe_file}")
 
 		header_lines = header.splitlines()
-		if len(header_lines) != 3 or not header_lines[0].startswith("Recipe: ") \
-				or not header_lines[1].startswith("Category: ") \
-				or not header_lines[2].startswith("Thumbnail: "):
+		if (len(header_lines) != 3 or not header_lines[0].startswith("Recipe: ")
+				or not header_lines[2].startswith("Thumbnail: ")):
 			raise ValueError(f"Invalid recipe file header: {recipe_file}")
 
 		name = header_lines[0][len("Recipe: "):]
-		category_name = header_lines[1][len("Category: "):]
+		category_line = header_lines[1]
+		if category_line.startswith("Category: "):
+			categories = [category_line[len("Category: "):]]
+		elif category_line.startswith("Categories: "):
+			categories = json.loads(category_line[len("Categories: "):])
+		else:
+			raise ValueError(f"Missing recipe categories: {recipe_file}")
 		image_name = header_lines[2][len("Thumbnail: "):]
-		if not name or not category_name or Path(image_name).name != image_name:
+		if (not name or not image_name or Path(image_name).name != image_name
+				or not isinstance(categories, list)
+				or any(not isinstance(item, str) or not item for item in categories)):
 			raise ValueError(f"Invalid recipe file header: {recipe_file}")
-		image_path = Path(cls.ROOTDATA) / "images" / image_name
+		image_path = cls.ROOTDATA / "images" / image_name
 		if not image_path.is_file():
 			raise FileNotFoundError(f"Recipe thumbnail not found: {image_path}")
 		return {
 			"name": name,
-			"category": category_name,
+			"categories": categories,
+			"file": recipe_file,
 			"image": image_path,
 			"ingredients": ingredients,
 			"steps": steps.rstrip("\n"),
 		}
 
 	@classmethod
-	def load_category_recipes(cls, category_name):
-		recipes_dir = Path(cls.ROOTDATA) / "recipes"
+	def load_category_recipes(cls, category_name=None):
+		recipes_dir = cls.ROOTDATA / "recipes"
 		if not recipes_dir.exists():
 			return []
 		if not recipes_dir.is_dir():
@@ -101,21 +118,36 @@ class RecipeLibrary:
 		recipes = []
 		for recipe_file in sorted(recipes_dir.glob("*.txt"), key=lambda path: path.name.casefold()):
 			recipe = cls.load_recipe_file(recipe_file)
-			if recipe.pop("category").casefold() == category_name.casefold():
+			if category_name is None or any(
+				name.casefold() == category_name.casefold() for name in recipe["categories"]
+			):
 				recipes.append(recipe)
 		return recipes
 
+	@staticmethod
+	def replace_file(path, content):
+		with NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as temporary:
+			staged = Path(temporary.name)
+			try:
+				temporary.write(content)
+				temporary.close()
+				os.replace(staged, path)
+			finally:
+				temporary.close()
+				staged.unlink(missing_ok=True)
+
 	def save_categories(self):
-		categories_file = Path(self.ROOTDATA) / "categories.txt"
+		categories_file = self.ROOTDATA / "categories.txt"
 		try:
-			with categories_file.open("w", encoding="utf-8", newline="") as file:
-				writer = csv.writer(file)
-				for category in self.categories:
-					thumbnail = category["thumbnail"]
-					thumbnail_value = (
-						thumbnail.name if isinstance(thumbnail, Path) else f"emoji:{thumbnail or '📚'}"
-					)
-					writer.writerow((category["name"], thumbnail_value))
+			rows = StringIO(newline="")
+			writer = csv.writer(rows)
+			for category in self.categories:
+				thumbnail = category["thumbnail"]
+				thumbnail_value = (
+					thumbnail.name if isinstance(thumbnail, Path) else f"emoji:{thumbnail or '📚'}"
+				)
+				writer.writerow((category["name"], thumbnail_value))
+			self.replace_file(categories_file, rows.getvalue().encode("utf-8"))
 		except OSError as error:
 			messagebox.showerror(
 				"Could not save categories",
@@ -136,12 +168,21 @@ class RecipeLibrary:
 			ttk.Button(bar, text="← Back", command=back).pack(side="left", padx=(0, 12))
 		ttk.Label(bar, text=title, font=("TkDefaultFont", 20, "bold")).pack(side="left")
 
-	def show_categories(self):
+	def show_categories(self, scroll_to_end=False):
 		self.clear()
 		self.header("Chef's Recipe Library")
+		ttk.Button(self.root, text="All Recipes", command=self.show_recipes).pack(
+			anchor="w", padx=18, pady=(0, 8)
+		)
 		ttk.Label(self.root, text="Recipe categories", padding=(20, 0)).pack(anchor="w")
-		body = ttk.Frame(self.root, padding=18)
-		body.pack(fill="both", expand=True)
+
+		footer = ttk.Frame(self.root, padding=18)
+		footer.pack(side="bottom", fill="x")
+		ttk.Button(footer, text="＋ Add category", command=self.add_category).pack(side="left")
+		ttk.Button(footer, text="＋ Add recipe", command=self.recipe_form).pack(side="right")
+
+		body, canvas = self.scrollable_list()
+
 		if not self.categories:
 			ttk.Label(body, text="No categories yet. Add one to get started.").pack(pady=25)
 		for category in self.categories:
@@ -152,10 +193,25 @@ class RecipeLibrary:
 					   command=lambda c=category: self.show_recipes(c)).pack(side="left", fill="x", expand=True)
 			ttk.Button(row, text="Edit", command=lambda c=category: self.edit_category(c)).pack(side="left", padx=4)
 			ttk.Button(row, text="Remove", command=lambda c=category: self.remove_category(c)).pack(side="left")
-		footer = ttk.Frame(self.root, padding=18)
-		footer.pack(fill="x")
-		ttk.Button(footer, text="＋ Add category", command=self.add_category).pack(side="left")
-		ttk.Button(footer, text="＋ Add recipe", command=lambda: self.recipe_form()).pack(side="right")
+
+		if scroll_to_end:
+			canvas.update_idletasks()
+			canvas.yview_moveto(1.0)
+
+	def scrollable_list(self):
+		viewport = ttk.Frame(self.root, padding=(18, 8))
+		viewport.pack(fill="both", expand=True)
+		canvas = tk.Canvas(viewport, highlightthickness=0)
+		scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
+		canvas.configure(yscrollcommand=scrollbar.set)
+		scrollbar.pack(side="right", fill="y")
+		canvas.pack(side="left", fill="both", expand=True)
+		body = ttk.Frame(canvas)
+		window = canvas.create_window((0, 0), window=body, anchor="nw")
+		body.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox(window)))
+		canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+
+		return body, canvas
 
 	def thumbnail(self, parent, value, size=70):
 		if isinstance(value, Path):
@@ -167,6 +223,38 @@ class RecipeLibrary:
 			return label
 		return tk.Label(parent, text=value or "📷", width=max(4, size // 9), height=2,
 						font=("TkDefaultFont", max(14, size // 3)), bg="#f1eee8", relief="flat")
+
+	def browse_image(self, parent):
+		pictures = Path.home() / "Pictures"
+		selected = filedialog.askopenfilename(
+			parent=parent,
+			title="Choose a photo",
+			initialdir=pictures if pictures.is_dir() else Path.home(),
+			filetypes=[("Image files", tuple(f"*{ext}" for ext in self.IMAGE_EXTENSIONS))],
+		)
+		if not selected:
+			return None
+
+		source = Path(selected)
+		suffix = source.suffix.lower()
+		try:
+			if suffix not in self.IMAGE_EXTENSIONS:
+				raise ValueError("Choose a BMP, GIF, JPEG, PNG, or WebP image.")
+			image_bytes = source.read_bytes()
+			with Image.open(BytesIO(image_bytes)) as image:
+				image.load()
+			images_dir = self.ROOTDATA / "images"
+			if source.parent.resolve() == images_dir.resolve():
+				return source.name
+			# Identical imports reuse the same file and different photos keep separate copies.
+			digest = hashlib.sha256(image_bytes).hexdigest()
+			destination = images_dir / f"photo-{digest}{suffix}"
+			if not destination.exists():
+				destination.write_bytes(image_bytes)
+			return destination.name
+		except (OSError, ValueError, Image.DecompressionBombError) as error:
+			messagebox.showerror("Could not import photo", str(error), parent=parent)
+			return None
 
 	def ask_category_details(self, title, category=None):
 		dialog = tk.Toplevel(self.root)
@@ -182,13 +270,21 @@ class RecipeLibrary:
 		if category:
 			name_entry.insert(0, category["name"])
 
-		ttk.Label(form, text="Image name (filename in data/images)").grid(
+		ttk.Label(form, text="Thumbnail image").grid(
 			row=1, column=0, sticky="w", pady=5
 		)
 		image_entry = ttk.Entry(form, width=32)
 		image_entry.grid(row=1, column=1, sticky="ew", pady=5)
 		if category and isinstance(category["thumbnail"], Path):
 			image_entry.insert(0, category["thumbnail"].name)
+
+		def browse():
+			filename = self.browse_image(dialog)
+			if filename:
+				image_entry.delete(0, "end")
+				image_entry.insert(0, filename)
+
+		ttk.Button(form, text="Browse…", command=browse).grid(row=1, column=2, padx=(8, 0))
 
 		error_label = ttk.Label(form, foreground="#b00020")
 		error_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
@@ -209,7 +305,7 @@ class RecipeLibrary:
 			if Path(image_name).name != image_name:
 				error_label.configure(text="Enter an image filename, not a path.")
 				return
-			image_path = Path(self.ROOTDATA) / "images" / image_name
+			image_path = self.ROOTDATA / "images" / image_name
 			if not image_path.is_file():
 				error_label.configure(text=f"Image not found: {image_name}")
 				return
@@ -237,7 +333,7 @@ class RecipeLibrary:
 		if not self.save_categories():
 			self.categories.remove(category)
 			return
-		self.show_categories()
+		self.show_categories(scroll_to_end=True)
 
 	def edit_category(self, category):
 		details = self.ask_category_details("Edit category", category)
@@ -253,41 +349,87 @@ class RecipeLibrary:
 		self.show_categories()
 
 	def remove_category(self, category):
-		if messagebox.askyesno("Remove category", f"Remove {category['name']} and its recipes?", parent=self.root):
+		name = category["name"]
+		if not messagebox.askyesno(
+			"Remove category", f"Remove {name}? Its recipes will still be available in All Recipes.",
+			parent=self.root,
+		):
+			return
+
+		changed_files = []
+		saved = False
+		try:
+			for recipe in self.load_category_recipes(name):
+				path = recipe["file"]
+				original = path.read_bytes()
+				lines = original.splitlines(keepends=True)
+				ending = b"\r\n" if lines[1].endswith(b"\r\n") else b"\n"
+				remaining = [item for item in recipe["categories"] if item.casefold() != name.casefold()]
+				lines[1] = f"Categories: {json.dumps(remaining)}".encode("utf-8") + ending
+				self.replace_file(path, b"".join(lines))
+				changed_files.append((path, original))
+
 			index = self.categories.index(category)
 			self.categories.pop(index)
-			if not self.save_categories():
+			saved = self.save_categories()
+			if not saved:
 				self.categories.insert(index, category)
-				return
-			self.show_categories()
-
-	def show_recipes(self, category):
-		try:
-			category["recipes"] = self.load_category_recipes(category["name"])
 		except (OSError, ValueError) as error:
-			messagebox.showerror(
-				"Could not load recipes",
-				f"Category recipes could not be loaded: {error}",
-				parent=self.root,
-			)
+			messagebox.showerror("Could not remove category", str(error), parent=self.root)
+
+		if saved:
+			self.show_categories()
 			return
+
+		for path, original in reversed(changed_files):
+			try:
+				self.replace_file(path, original)
+			except OSError as error:
+				messagebox.showerror("Could not restore recipe categories", str(error), parent=self.root)
+
+	def show_recipes(self, category=None):
+		try:
+			recipes = self.load_category_recipes(category["name"] if category else None)
+		except (OSError, ValueError) as error:
+			messagebox.showerror("Could not load recipes", str(error), parent=self.root)
+			return
+
+		if category:
+			category["recipes"] = recipes
 		self.clear()
-		self.header(category["name"].title(), self.show_categories)
-		body = ttk.Frame(self.root, padding=18)
-		body.pack(fill="both", expand=True)
-		if not category["recipes"]:
-			ttk.Label(body, text="No recipes in this category yet.").pack(pady=25)
-		for recipe in category["recipes"]:
+		self.header(category["name"].title() if category else "All Recipes", self.show_categories)
+		ttk.Button(self.root, text="＋ Add recipe", command=lambda: self.recipe_form(
+			category, return_to=lambda: self.show_recipes(category)
+		), padding=8).pack(side="bottom", anchor="e", padx=20, pady=16)
+		body, _ = self.scrollable_list()
+		if not recipes:
+			text = "No recipes in this category yet." if category else "No recipes yet."
+			ttk.Label(body, text=text).pack(pady=25)
+		for recipe in recipes:
 			row = ttk.Frame(body, padding=9, relief="groove")
 			row.pack(fill="x", pady=5)
-			self.thumbnail(row, recipe.get("image", "🍽️"), 50).pack(side="left", padx=(0, 12))
+			self.thumbnail(row, recipe["image"], 50).pack(side="left", padx=(0, 12))
 			ttk.Button(row, text=recipe["name"], command=lambda r=recipe: self.show_recipe(category, r)).pack(
-				side="left", fill="x", expand=True)
+				side="left", fill="x", expand=True
+			)
+			ttk.Button(row, text="Remove", command=lambda r=recipe: self.remove_recipe(category, r)).pack(
+				side="right", padx=(8, 0)
+			)
 			ttk.Button(row, text="Edit", command=lambda r=recipe: self.recipe_form(category, r)).pack(
 				side="right", padx=(8, 0)
 			)
-		ttk.Button(self.root, text="＋ Add recipe", command=lambda: self.recipe_form(category),
-				   padding=8).pack(anchor="e", padx=20, pady=16)
+
+	def remove_recipe(self, category, recipe):
+		if not messagebox.askyesno("Remove recipe", f"Delete {recipe['name']} from All Recipes and every category?", parent=self.root):
+			return
+
+		try:
+			recipe["file"].unlink(missing_ok=True)
+		except OSError as error:
+			messagebox.showerror("Could not remove recipe", str(error), parent=self.root)
+			return
+
+		self.show_recipes(category)
 
 	@staticmethod
 	def is_valid_recipe_name(title):
@@ -303,7 +445,7 @@ class RecipeLibrary:
 			or title.split(".", 1)[0].upper() in reserved_names
 		)
 
-	def write_recipe_file(self, category, recipe, overwrite=False):
+	def write_recipe_file(self, recipe, original=None):
 		title = recipe["name"]
 		if not self.is_valid_recipe_name(title):
 			messagebox.showerror(
@@ -322,7 +464,7 @@ class RecipeLibrary:
 				parent=self.root,
 			)
 			return False
-		image_path = Path(self.ROOTDATA) / "images" / image_name
+		image_path = self.ROOTDATA / "images" / image_name
 		if not image_path.is_file():
 			messagebox.showerror(
 				"Recipe image not found",
@@ -331,130 +473,56 @@ class RecipeLibrary:
 			)
 			return False
 
-		recipe_file = Path(self.ROOTDATA) / "recipes" / f"{title}.txt"
+		recipes_dir = self.ROOTDATA / "recipes"
 		content = (
 			f"Recipe: {title}\n"
-			f"Category: {category['name']}\n"
+			f"Categories: {json.dumps(recipe['categories'], ensure_ascii=False)}\n"
 			f"Thumbnail: {image_name}\n\n"
 			f"Ingredients:\n{recipe['ingredients']}\n\n"
 			f"Steps:\n{recipe['steps']}\n"
 		)
 		try:
-			recipe_file.parent.mkdir(parents=True, exist_ok=True)
-		except OSError as error:
-			messagebox.showerror(
-				"Could not save recipe",
-				f"Recipe changes were not saved: {error}",
-				parent=self.root,
-			)
-			return False
-		try:
-			mode = "w" if overwrite else "x"
-			with recipe_file.open(mode, encoding="utf-8", newline="") as file:
-				file.write(content)
-		except FileExistsError:
-			messagebox.showerror(
-				"Recipe file already exists",
-				f"A recipe file named {recipe_file.name} already exists.",
-				parent=self.root,
-			)
-			return False
-		except OSError as error:
-			messagebox.showerror(
-				"Could not save recipe",
-				f"Recipe changes were not saved: {error}",
-				parent=self.root,
-			)
-			return False
-		return True
-
-	def save_category_recipes(self, category, recipes):
-		try:
-			existing_recipes = self.load_category_recipes(category["name"])
-		except (OSError, ValueError) as error:
-			messagebox.showerror(
-				"Could not load recipes",
-				f"Category recipes could not be loaded: {error}",
-				parent=self.root,
-			)
-			return False
-
-		recipes_dir = Path(self.ROOTDATA) / "recipes"
-		existing_files = {
-			recipes_dir / f"{recipe['name']}.txt"
-			for recipe in existing_recipes
-		}
-		destinations = []
-		seen_names = set()
-		for recipe in recipes:
-			name = recipe["name"]
-			if not self.is_valid_recipe_name(name):
-				messagebox.showerror(
-					"Invalid recipe name",
-					"Use a recipe name that is valid as a filename.",
-					parent=self.root,
-				)
-				return False
-			if name.casefold() in seen_names:
-				messagebox.showerror(
-					"Duplicate recipe",
-					"Recipe names must be unique within a category.",
-					parent=self.root,
-				)
-				return False
-			seen_names.add(name.casefold())
-			destination = recipes_dir / f"{name}.txt"
-			if destination.exists() and destination not in existing_files:
-				messagebox.showerror(
-					"Recipe file already exists",
-					f"A recipe file named {destination.name} already exists.",
-					parent=self.root,
-				)
-				return False
-			destinations.append(destination)
-
-		try:
 			recipes_dir.mkdir(parents=True, exist_ok=True)
-		except OSError as error:
-			messagebox.showerror(
-				"Could not save recipes",
-				f"Category recipes were not saved: {error}",
-				parent=self.root,
-			)
+			if original and self.load_recipe_file(original["file"]) != original:
+				raise ValueError("This recipe changed. Reopen it before saving.")
+			for other in self.load_category_recipes():
+				if original and other["file"] == original["file"]:
+					continue
+				if other["name"].casefold() == title.casefold():
+					raise ValueError("A recipe with that name already exists.")
+
+			# Edits use the same file even when the title or categories change.
+			if original:
+				recipe_file = original["file"]
+			else:
+				recipe_file = recipes_dir / f"{title}.txt"
+				if recipe_file.exists():
+					recipe_file = recipes_dir / f"{uuid4().hex}.txt"
+
+			if original:
+				self.replace_file(recipe_file, content.encode("utf-8"))
+			else:
+				file = recipe_file.open("x", encoding="utf-8")
+				try:
+					with file:
+						file.write(content)
+				except OSError:
+					recipe_file.unlink(missing_ok=True)
+					raise
+
+		except (OSError, ValueError) as error:
+			messagebox.showerror("Could not save recipe", str(error), parent=self.root)
 			return False
-
-		for recipe, destination in zip(recipes, destinations):
-			if not self.write_recipe_file(category, recipe, overwrite=destination in existing_files):
-				return False
-
-		for stale_file in existing_files.difference(destinations):
-			try:
-				stale_file.unlink()
-			except OSError as error:
-				messagebox.showerror(
-					"Could not save recipes",
-					f"Category recipes were not fully saved: {error}",
-					parent=self.root,
-				)
-				return False
 		return True
 
-	def recipe_form(self, category=None, recipe=None):
+	def recipe_form(self, category=None, recipe=None, return_to=None):
 		try:
 			image_files = self.load_image_files()
 		except OSError as error:
 			messagebox.showerror("Could not load images", str(error), parent=self.root)
 			return
-		if not image_files:
-			messagebox.showerror(
-				"No images found",
-				"Add an image to the data/images folder before saving a recipe.",
-				parent=self.root,
-			)
-			return
-
 		editing = recipe is not None
-		back = lambda: self.show_recipes(category) if category else self.show_categories()
+		back = return_to or (lambda: self.show_recipes(category) if category else self.show_categories())
 		self.clear()
 		self.header("Edit recipe" if editing else "Add recipe", back)
 		form = ttk.Frame(self.root, padding=20)
@@ -465,22 +533,29 @@ class RecipeLibrary:
 		if recipe:
 			name.insert(0, recipe["name"])
 
-		ttk.Label(form, text="Category").grid(row=1, column=0, sticky="w", pady=5)
-		selected = tk.StringVar(value=category["name"] if category else (
-			self.categories[0]["name"] if self.categories else ""
-		))
-		choices = ttk.Combobox(
-			form,
-			textvariable=selected,
-			state="disabled" if editing else "readonly",
-			values=[item["name"] for item in self.categories],
-		)
-		choices.grid(row=1, column=1, sticky="ew", pady=5)
+		ttk.Label(form, text="Categories").grid(row=1, column=0, sticky="nw", pady=5)
+		assigned = recipe["categories"] if editing else [category["name"]] if category else []
+		selected_names = {name.casefold() for name in assigned}
+		option_names = {item["name"].casefold(): item["name"] for item in self.categories}
+
+		category_field = ttk.Frame(form)
+		category_field.grid(row=1, column=1, sticky="ew", pady=5)
+		ttk.Label(category_field, text="Click categories to select or deselect.").pack(anchor="w")
+		category_list = tk.Listbox(category_field, selectmode=tk.MULTIPLE, exportselection=False, height=4)
+		scrollbar = ttk.Scrollbar(category_field, orient="vertical", command=category_list.yview)
+		category_list.configure(yscrollcommand=scrollbar.set)
+		scrollbar.pack(side="right", fill="y")
+		category_list.pack(side="left", fill="x", expand=True)
+		category_names = list(option_names.values())
+		for index, category_name in enumerate(category_names):
+			category_list.insert("end", category_name)
+			if category_name.casefold() in selected_names:
+				category_list.selection_set(index)
 
 		image_names = [image_path.name for image_path in image_files]
-		selected_image = recipe["image"].name if recipe else image_names[0]
+		selected_image = recipe["image"].name if editing else ""
 		image = tk.StringVar(value=selected_image)
-		ttk.Label(form, text="Thumbnail image").grid(row=2, column=0, sticky="w", pady=5)
+		ttk.Label(form, text="Thumbnail image (required)").grid(row=2, column=0, sticky="w", pady=5)
 		image_choices = ttk.Combobox(
 			form,
 			textvariable=image,
@@ -488,6 +563,17 @@ class RecipeLibrary:
 			values=image_names,
 		)
 		image_choices.grid(row=2, column=1, sticky="ew", pady=5)
+
+		def browse():
+			filename = self.browse_image(self.root)
+			if filename:
+				if filename not in image_names:
+					image_names.append(filename)
+					image_choices.configure(values=image_names)
+				image.set(filename)
+
+		ttk.Button(form, text="Browse…", command=browse).grid(row=2, column=2, padx=(8, 0))
+
 		ttk.Label(form, text="Ingredients (one per line)").grid(row=3, column=0, sticky="nw", pady=5)
 		ingredients = tk.Text(form, height=7, wrap="word")
 		ingredients.grid(row=3, column=1, sticky="nsew", pady=5)
@@ -503,35 +589,28 @@ class RecipeLibrary:
 
 		def save():
 			title = name.get().strip()
-			target = category if editing else next(
-				(item for item in self.categories if item["name"] == selected.get()),
-				None,
-			)
-			if target is None:
-				messagebox.showerror("Category required", "Add a category before saving a recipe.", parent=self.root)
-				return
 			if not title:
 				messagebox.showerror("Name required", "Enter a recipe name.", parent=self.root)
 				return
-			image_path = Path(self.ROOTDATA) / "images" / image.get()
-			if image_path not in image_files:
-				messagebox.showerror("Image required", "Choose an image from the images folder.", parent=self.root)
+			image_path = self.ROOTDATA / "images" / image.get()
+			if image.get() not in image_names or not image_path.is_file():
+				messagebox.showerror(
+					"Image required", "Select a thumbnail from the list or click Browse to add a photo.",
+					parent=self.root,
+				)
 				return
 			updated_recipe = {
 				"name": title,
+				"categories": [category_names[index] for index in category_list.curselection()],
 				"image": image_path,
 				"ingredients": ingredients.get("1.0", "end-1c").strip(),
 				"steps": steps.get("1.0", "end-1c").strip(),
 			}
-			updated_recipes = list(target["recipes"])
-			if editing:
-				updated_recipes[updated_recipes.index(recipe)] = updated_recipe
-			else:
-				updated_recipes.append(updated_recipe)
-			if not self.save_category_recipes(target, updated_recipes):
-				return
-			target["recipes"] = updated_recipes
-			self.show_recipes(target)
+			if self.write_recipe_file(updated_recipe, original=recipe):
+				if return_to:
+					return_to()
+				else:
+					self.show_recipes(category)
 
 		actions = ttk.Frame(self.root, padding=(20, 0, 20, 18))
 		actions.pack(fill="x")
@@ -544,6 +623,9 @@ class RecipeLibrary:
 	def show_recipe(self, category, recipe):
 		self.clear()
 		self.header(recipe["name"], lambda: self.show_recipes(category))
+		active_names = {item["name"].casefold() for item in self.categories}
+		categories = ", ".join(name for name in recipe["categories"] if name.casefold() in active_names) or "None"
+		ttk.Label(self.root, text=f"Categories: {categories}").pack(anchor="w", padx=20, pady=(0, 8))
 		self.thumbnail(self.root, recipe.get("image", "🍽️"), 100).pack(fill="x", padx=20, pady=(0, 14))
 		split = ttk.Panedwindow(self.root, orient="horizontal")
 		split.pack(fill="both", expand=True, padx=20, pady=(0, 20))
@@ -564,5 +646,11 @@ class RecipeLibrary:
 
 if __name__ == "__main__":
 	root = tk.Tk()
-	RecipeLibrary(root)
+	try:
+		RecipeLibrary(root)
+	except (OSError, ValueError) as error:
+		root.withdraw()
+		messagebox.showerror("Could not open recipe library", str(error), parent=root)
+		root.destroy()
+		raise SystemExit(1)
 	root.mainloop()
