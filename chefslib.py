@@ -7,6 +7,7 @@ from fractions import Fraction
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import time_ns
 from urllib.parse import quote, unquote
 from uuid import uuid4
 import tkinter as tk
@@ -31,6 +32,8 @@ class RecipeLibrary:
 		"oz": ("mass", Fraction("28.349523125")),
 		"lb": ("mass", Fraction("453.59237")),
 	}
+	SORT_OPTIONS = ("Recently added", "Oldest added", "Alphabetical", "Reverse alphabetical")
+	PIN_GOLD = "#c69224"
 	ROOTDATA = Path(__file__).resolve().parent / "data"
 
 	def __init__(self, root):
@@ -40,7 +43,55 @@ class RecipeLibrary:
 		self.root.minsize(650, 450)
 		(self.ROOTDATA / "images").mkdir(parents=True, exist_ok=True)
 		self.categories = self.load_categories()
+		preferences = self.ROOTDATA / "preferences.json"
+		self.preferences = json.loads(preferences.read_text(encoding="utf-8")) if preferences.exists() else {}
+		if not isinstance(self.preferences, dict):
+			raise ValueError("Invalid recipe library preferences.")
 		self.show_categories()
+
+	def save_preferences(self, **updates):
+		preferences = dict(self.preferences, **updates)
+		try:
+			self.replace_file(self.ROOTDATA / "preferences.json", json.dumps(preferences, ensure_ascii=True).encode("utf-8"))
+		except OSError as error:
+			messagebox.showerror("Could not save preferences", str(error), parent=self.root)
+			return False
+		self.preferences = preferences
+		return True
+
+	@staticmethod
+	def sorted_tiles(entries, order):
+		ordered = sorted(entries, key=lambda entry: entry[0].casefold(), reverse=order == "Reverse alphabetical")
+		if order in ("Recently added", "Oldest added"):
+			ordered.sort(key=lambda entry: entry[4], reverse=order == "Recently added")
+		ordered.sort(key=lambda entry: not entry[3])
+		return ordered
+
+	def edit_all_recipes(self):
+		dialog = tk.Toplevel(self.root)
+		dialog.title("Edit All Recipes photo")
+		dialog.transient(self.root)
+		form = ttk.Frame(dialog, padding=16)
+		form.pack(fill="both", expand=True)
+		photo = tk.StringVar(master=dialog, value=self.preferences.get("all_photo") or "")
+		ttk.Label(form, textvariable=photo).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+		def browse():
+			filename = self.browse_image(dialog)
+			if filename:
+				photo.set(filename)
+
+		ttk.Button(form, text="Browse…", command=browse).grid(row=1, column=0, sticky="w")
+		ttk.Button(form, text="Use blank square", command=lambda: photo.set("")).grid(row=1, column=1, sticky="w", padx=8)
+
+		def save():
+			if self.save_preferences(all_photo=photo.get()):
+				dialog.destroy()
+				self.show_recipes()
+
+		ttk.Button(form, text="Cancel", command=dialog.destroy).grid(row=3, column=0)
+		ttk.Button(form, text="Save", command=save).grid(row=3, column=1, sticky="e")
+		dialog.grab_set()
 
 	@classmethod
 	def load_categories(cls):
@@ -53,10 +104,12 @@ class RecipeLibrary:
 			for line_number, row in enumerate(csv.reader(file), start=1):
 				if not row or not any(field.strip() for field in row):
 					continue
-				if len(row) != 2 or not all(field.strip() for field in row):
+				if len(row) != 2 or not row[0].strip():
 					raise ValueError(f"Invalid category entry on line {line_number} of {categories_file}")
 				name, image_name = (field.strip() for field in row)
-				if image_name.startswith("emoji:"):
+				if not image_name:
+					thumbnail = None
+				elif image_name.startswith("emoji:"):
 					thumbnail = image_name[len("emoji:"):]
 				else:
 					if Path(image_name).name != image_name:
@@ -94,6 +147,9 @@ class RecipeLibrary:
 			raise ValueError(f"Invalid recipe file: {recipe_file}")
 
 		header_lines = header.splitlines()
+		added = None
+		if header_lines and header_lines[-1].startswith("Added: "):
+			added = int(header_lines.pop()[len("Added: "):])
 		if (len(header_lines) not in (3, 4) or not header_lines[0].startswith("Recipe: ")
 				or not header_lines[2].startswith("Thumbnail: ")):
 			raise ValueError(f"Invalid recipe file header: {recipe_file}")
@@ -107,7 +163,7 @@ class RecipeLibrary:
 		else:
 			raise ValueError(f"Missing recipe categories: {recipe_file}")
 		image_name = header_lines[2][len("Thumbnail: "):]
-		if (not name or not image_name or Path(image_name).name != image_name
+		if (not name or Path(image_name).name != image_name
 				or not isinstance(categories, list)
 				or any(not isinstance(item, str) or not item for item in categories)):
 			raise ValueError(f"Invalid recipe file header: {recipe_file}")
@@ -121,8 +177,8 @@ class RecipeLibrary:
 					or not all(isinstance(item, str) and item.strip() for item in yield_info)):
 				raise ValueError(f"Invalid recipe yield: {recipe_file}")
 			cls.positive_yield(yield_info[0])
-		image_path = cls.ROOTDATA / "images" / image_name
-		if not image_path.is_file():
+		image_path = cls.ROOTDATA / "images" / image_name if image_name else None
+		if image_path is not None and not image_path.is_file():
 			raise FileNotFoundError(f"Recipe thumbnail not found: {image_path}")
 		return {
 			"name": name,
@@ -132,6 +188,7 @@ class RecipeLibrary:
 			"ingredients": ingredients,
 			"steps": steps.rstrip("\n"),
 			"yield": yield_info,
+			"added": added if added is not None else recipe_file.stat().st_mtime_ns,
 		}
 
 	@classmethod
@@ -170,7 +227,7 @@ class RecipeLibrary:
 			for category in self.categories if categories is None else categories:
 				thumbnail = category["thumbnail"]
 				thumbnail_value = (
-					thumbnail.name if isinstance(thumbnail, Path) else f"emoji:{thumbnail or '📚'}"
+					thumbnail.name if isinstance(thumbnail, Path) else f"emoji:{thumbnail}" if thumbnail else ""
 				)
 				writer.writerow((category["name"], thumbnail_value))
 			self.replace_file(categories_file, rows.getvalue().encode("utf-8"))
@@ -201,50 +258,69 @@ class RecipeLibrary:
 			row=0, column=1, padx=12
 		)
 
-	def show_categories(self, scroll_to_end=False):
+	def show_categories(self):
 		self.clear()
 		self.header("Chef's Recipe Library")
-		toolbar = ttk.Frame(self.root, padding=(18, 0))
-		toolbar.pack(fill="x")
-		ttk.Button(toolbar, text="All Recipes", command=self.show_recipes).pack(side="left")
-
 		footer = ttk.Frame(self.root, padding=18)
 		footer.pack(side="bottom", fill="x")
 		ttk.Button(footer, text="＋ Add category", command=self.add_category).pack(side="left")
 		ttk.Button(footer, text="＋ Add recipe", command=self.recipe_form).pack(side="right")
 
-		canvas = self.searchable_tiles("categories", [
-			(category["name"], category["thumbnail"], lambda item=category: self.show_recipes(item))
-			for category in self.categories
-		], "No categories yet. Add one to get started.")
+		favorites = self.preferences.get("favorite_categories", [])
+		filename = self.preferences.get("all_photo")
+		all_photo = self.ROOTDATA / "images" / filename if filename else None
+		if all_photo and not all_photo.is_file():
+			all_photo = None
+		self.searchable_tiles("categories", [
+			(category["name"], category["thumbnail"], lambda item=category: self.show_recipes(item),
+			 category["name"].casefold() in favorites, index)
+			for index, category in enumerate(self.categories)
+		], "No categories yet. Add one to get started.",
+			pinned=("All Recipes", all_photo, self.show_recipes, False, 0),
+			order=self.preferences.get("category_order", "Alphabetical"),
+			save_order=lambda value: self.save_preferences(category_order=value))
 
-		if scroll_to_end:
-			canvas.update_idletasks()
-			canvas.yview_moveto(1.0)
-
-	def searchable_tiles(self, kind, entries, empty_text):
+	def searchable_tiles(self, kind, entries, empty_text, *, order, save_order, pinned=None):
 		search = ttk.Frame(self.root, padding=(18, 8, 18, 0))
 		search.pack(fill="x")
 		ttk.Label(search, text=f"Search {kind}").pack(side="left", padx=(0, 8))
 		query = tk.StringVar(master=search)
 		field = ttk.Entry(search, textvariable=query)
 		field.pack(side="left", fill="x", expand=True)
+		sort = ttk.Combobox(search, values=self.SORT_OPTIONS, state="readonly", width=21)
+		sort.set(order)
+		sort.pack(side="right", padx=(10, 0))
+		ttk.Label(search, text="Sort").pack(side="right", padx=(12, 0))
 		body, canvas = self.scrollable_list()
 
 		def refresh(*_):
 			term = query.get().strip().casefold()
-			matches = [entry for entry in entries if term in entry[0].casefold()]
+			matches = self.sorted_tiles([entry for entry in entries if term in entry[0].casefold()], order)
 			for child in body.winfo_children():
 				child.destroy()
-			if matches:
+			has_matches = bool(matches)
+			if pinned or matches:
 				grid = ttk.Frame(body)
 				grid.pack(fill="x")
+				if pinned:
+					favorites = sum(entry[3] for entry in matches)
+					matches = [*matches[:favorites], pinned, *matches[favorites:]]
 				self.tile_grid(grid, matches)
-			else:
+			if not has_matches:
 				message = f"No matching {kind}." if term else empty_text
 				ttk.Label(body, text=message).pack(pady=25)
 			canvas.yview_moveto(0)
 
+		def change_sort(_event):
+			nonlocal order
+			selected = sort.get()
+			if save_order(selected):
+				order = selected
+				refresh()
+			else:
+				sort.set(order)
+
+		sort.bind("<<ComboboxSelected>>", change_sort)
 		query.trace_add("write", refresh)
 		field.bind("<Escape>", lambda _event: query.set(""))
 		refresh()
@@ -253,22 +329,27 @@ class RecipeLibrary:
 	def tile_grid(self, body, entries):
 		thumbnail_size = 112
 		tiles = []
-		for name, thumbnail, command in entries:
+		for name, thumbnail, command, favorite, _added in entries:
 			options = {}
 			if isinstance(thumbnail, Path):
 				with Image.open(thumbnail) as image:
 					square = ImageOps.fit(ImageOps.exif_transpose(image), (thumbnail_size, thumbnail_size))
 				photo = ImageTk.PhotoImage(square, master=body)
 				options.update(image=photo, compound="top")
+			elif thumbnail is None:
+				photo = self.blank_thumbnail(body, thumbnail_size)
+				options.update(image=photo, compound="top")
 			else:
 				photo = None
 				name = f"{thumbnail or '📷'}\n{name}"
+			border = tk.Frame(body, background=self.PIN_GOLD) if favorite else ttk.Frame(body)
 			tile = tk.Button(
-				body, text=name, command=command, wraplength=136, justify="center",
+				border, text=name, command=command, wraplength=136, justify="center",
 				anchor="n" if photo else "center", padx=8, pady=8, **options,
 			)
 			tile.photo = photo
-			tiles.append(tile)
+			tile.pack(fill="both", expand=True, padx=3, pady=3)
+			tiles.append(border)
 
 		columns = 0
 
@@ -306,7 +387,16 @@ class RecipeLibrary:
 
 		return body, canvas
 
+	@staticmethod
+	def blank_thumbnail(parent, size):
+		return ImageTk.PhotoImage(Image.new("RGB", (size, size), "#f1eee8"), master=parent)
+
 	def thumbnail(self, parent, value, size=70):
+		if value is None:
+			photo = self.blank_thumbnail(parent, size)
+			label = ttk.Label(parent, image=photo)
+			label.image = photo
+			return label
 		if isinstance(value, Path):
 			with Image.open(value) as image:
 				image.thumbnail((size, size))
@@ -363,12 +453,12 @@ class RecipeLibrary:
 		if category:
 			name_entry.insert(0, category["name"])
 
-		ttk.Label(form, text="Thumbnail image").grid(
+		ttk.Label(form, text="Thumbnail image (optional)").grid(
 			row=1, column=0, sticky="w", pady=5
 		)
 		image_entry = ttk.Entry(form, width=32)
 		image_entry.grid(row=1, column=1, sticky="ew", pady=5)
-		if category:
+		if category and category["thumbnail"] is not None:
 			thumbnail = category["thumbnail"]
 			image_entry.insert(0, thumbnail.name if isinstance(thumbnail, Path) else f"emoji:{thumbnail}")
 
@@ -380,15 +470,30 @@ class RecipeLibrary:
 
 		ttk.Button(form, text="Browse…", command=browse).grid(row=1, column=2, padx=(8, 0))
 
+		if category:
+			key = category["name"].casefold()
+			favorite = tk.BooleanVar(master=dialog, value=key in self.preferences.get("favorite_categories", []))
+			pin_border = tk.Frame(form, background=self.PIN_GOLD, padx=3, pady=3)
+			pin_border.grid(row=2, column=1, sticky="w", pady=(4, 0))
+			ttk.Checkbutton(pin_border, text="Pin category", variable=favorite).pack()
+
 		error_label = ttk.Label(form, foreground="#b00020")
-		error_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+		error_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(5, 0))
 		result = []
+
+		def finish(name, thumbnail):
+			settings = (favorite.get(),) if category else ()
+			result.append((name, thumbnail, *settings))
+			dialog.destroy()
 
 		def submit():
 			name = name_entry.get().strip()
 			image_name = image_entry.get().strip()
-			if not name or not image_name:
-				error_label.configure(text="Enter both a category name and an image name.")
+			if not name:
+				error_label.configure(text="Enter a category name.")
+				return
+			if name.casefold() == "all recipes" and (not category or category["name"].casefold() != "all recipes"):
+				error_label.configure(text="All Recipes is a built-in view.")
 				return
 			if any(
 				item is not category and item["name"].casefold() == name.casefold()
@@ -397,8 +502,10 @@ class RecipeLibrary:
 				error_label.configure(text="That category already exists.")
 				return
 			if category and isinstance(category["thumbnail"], str) and image_name == f"emoji:{category['thumbnail']}":
-				result.append((name, category["thumbnail"]))
-				dialog.destroy()
+				finish(name, category["thumbnail"])
+				return
+			if not image_name:
+				finish(name, None)
 				return
 			if Path(image_name).name != image_name:
 				error_label.configure(text="Enter an image filename, not a path.")
@@ -407,11 +514,10 @@ class RecipeLibrary:
 			if not image_path.is_file():
 				error_label.configure(text=f"Image not found: {image_name}")
 				return
-			result.append((name, image_path))
-			dialog.destroy()
+			finish(name, image_path)
 
 		actions = ttk.Frame(form)
-		actions.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+		actions.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(12, 0))
 		ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
 		ttk.Button(actions, text="Save", command=submit).pack(side="right", padx=(0, 8))
 		if category:
@@ -435,19 +541,28 @@ class RecipeLibrary:
 		if not self.save_categories():
 			self.categories.remove(category)
 			return
-		self.show_categories(scroll_to_end=True)
+		self.show_categories()
 
 	def edit_category(self, category):
 		details = self.ask_category_details("Edit category", category)
 		if details is None:
 			return
-		name, image_path = details
+		name, image_path, favorite = details
 		updated = dict(category, name=name, thumbnail=image_path)
 		categories = self.categories.copy()
 		index = categories.index(category)
 		categories[index] = updated
 		if self.save_category_change(category["name"], name, categories):
 			self.categories = categories
+			old_key, key = category["name"].casefold(), name.casefold()
+			favorites = set(self.preferences.get("favorite_categories", []))
+			favorites.discard(old_key)
+			if favorite:
+				favorites.add(key)
+			orders = self.preferences.get("recipe_sort", {}).copy()
+			if old_key != key and old_key in orders:
+				orders[key] = orders.pop(old_key)
+			self.save_preferences(favorite_categories=sorted(favorites), recipe_sort=orders)
 			self.show_recipes(updated)
 
 	def remove_category(self, category, dialog=None):
@@ -463,6 +578,11 @@ class RecipeLibrary:
 		categories.remove(category)
 		if self.save_category_change(name, None, categories, parent):
 			self.categories = categories
+			key = name.casefold()
+			favorites = [item for item in self.preferences.get("favorite_categories", []) if item != key]
+			orders = self.preferences.get("recipe_sort", {}).copy()
+			orders.pop(key, None)
+			self.save_preferences(favorite_categories=favorites, recipe_sort=orders)
 			if dialog:
 				dialog.destroy()
 			self.show_categories()
@@ -490,6 +610,9 @@ class RecipeLibrary:
 				lines = original.splitlines(keepends=True)
 				ending = b"\r\n" if lines[1].endswith(b"\r\n") else b"\n"
 				lines[1] = f"Categories: {json.dumps(updated_names)}".encode("utf-8") + ending
+				header_end = next(index for index, line in enumerate(lines) if not line.strip())
+				if not lines[header_end - 1].startswith(b"Added: "):
+					lines.insert(header_end, f"Added: {recipe['added']}".encode("ascii") + ending)
 				self.replace_file(path, b"".join(lines))
 				changed_files.append((path, original))
 
@@ -513,16 +636,29 @@ class RecipeLibrary:
 			return
 
 		self.clear()
-		edit = ("Edit category", lambda: self.edit_category(category)) if category else None
+		edit = ("Edit category", lambda: self.edit_category(category)) if category else ("Edit photo", self.edit_all_recipes)
 		self.header(category["name"].title() if category else "All Recipes", self.show_categories, action=edit)
 		ttk.Button(self.root, text="＋ Add recipe", command=lambda: self.recipe_form(
 			category, return_to=lambda: self.show_recipes(category)
 		), padding=8).pack(side="bottom", anchor="e", padx=20, pady=16)
 		empty_text = "No recipes in this category yet." if category else "No recipes yet."
+		favorites = self.preferences.get("favorite_recipes", [])
+		key = category["name"].casefold() if category else None
+		order = (self.preferences.get("recipe_sort", {}).get(key, "Alphabetical")
+		         if category else self.preferences.get("all_sort", "Alphabetical"))
+
+		def save_order(value):
+			if key is None:
+				return self.save_preferences(all_sort=value)
+			orders = self.preferences.get("recipe_sort", {}).copy()
+			orders[key] = value
+			return self.save_preferences(recipe_sort=orders)
+
 		self.searchable_tiles("recipes", [
-			(recipe["name"], recipe["image"], lambda item=recipe: self.show_recipe(category, item))
+			(recipe["name"], recipe["image"], lambda item=recipe: self.show_recipe(category, item),
+			 recipe["file"].name in favorites, recipe["added"])
 			for recipe in recipes
-		], empty_text)
+		], empty_text, order=order, save_order=save_order)
 
 	def delete_recipe(self, category, recipe, return_to=None):
 		if not messagebox.askyesno("Delete recipe", f"Delete {recipe['name']} from All Recipes and every category?", parent=self.root):
@@ -563,8 +699,8 @@ class RecipeLibrary:
 			)
 			return False
 
-		image_value = recipe["image"]
-		image_name = image_value.name if isinstance(image_value, Path) else str(image_value)
+		image_value = recipe.get("image")
+		image_name = image_value.name if isinstance(image_value, Path) else image_value or ""
 		if Path(image_name).name != image_name:
 			messagebox.showerror(
 				"Invalid recipe image",
@@ -573,7 +709,7 @@ class RecipeLibrary:
 			)
 			return False
 		image_path = self.ROOTDATA / "images" / image_name
-		if not image_path.is_file():
+		if image_name and not image_path.is_file():
 			messagebox.showerror(
 				"Recipe image not found",
 				f"Image not found: {image_name}",
@@ -583,10 +719,11 @@ class RecipeLibrary:
 
 		recipes_dir = self.ROOTDATA / "recipes"
 		yield_header = f"Yield: {json.dumps(recipe['yield'])}\n" if recipe.get("yield") else ""
+		added = original["added"] if original else time_ns()
 		content = (
 			f"Recipe: {title}\n"
 			f"Categories: {json.dumps(recipe['categories'], ensure_ascii=False)}\n"
-			f"Thumbnail: {image_name}\n{yield_header}\n"
+			f"Thumbnail: {image_name}\n{yield_header}Added: {added}\n\n"
 			f"Ingredients:\n{recipe['ingredients']}\n\n"
 			f"Steps:\n{recipe['steps']}\n"
 		)
@@ -795,10 +932,11 @@ class RecipeLibrary:
 			if category_name.casefold() in selected_names:
 				category_list.selection_set(index)
 
-		image_names = [image_path.name for image_path in image_files]
-		selected_image = recipe["image"].name if editing else ""
+		no_photo = "No photo"
+		image_names = [no_photo, *(image_path.name for image_path in image_files)]
+		selected_image = recipe["image"].name if editing and recipe["image"] else no_photo
 		image = tk.StringVar(value=selected_image)
-		ttk.Label(form, text="Thumbnail image (required)").grid(row=2, column=0, sticky="w", pady=5)
+		ttk.Label(form, text="Thumbnail image (optional)").grid(row=2, column=0, sticky="w", pady=5)
 		image_choices = ttk.Combobox(
 			form,
 			textvariable=image,
@@ -860,12 +998,9 @@ class RecipeLibrary:
 			if not title:
 				messagebox.showerror("Name required", "Enter a recipe name.", parent=self.root)
 				return
-			image_path = self.ROOTDATA / "images" / image.get()
-			if image.get() not in image_names or not image_path.is_file():
-				messagebox.showerror(
-					"Image required", "Select a thumbnail from the list or click Browse to add a photo.",
-					parent=self.root,
-				)
+			image_path = None if image.get() == no_photo else self.ROOTDATA / "images" / image.get()
+			if image_path is not None and (image.get() not in image_names or not image_path.is_file()):
+				messagebox.showerror("Photo unavailable", "Choose an available photo or select No photo.", parent=self.root)
 				return
 			amount, unit = yield_amount.get().strip(), yield_unit.get().strip()
 			yield_info = None
@@ -910,10 +1045,27 @@ class RecipeLibrary:
 			recipe["name"], back or (lambda: self.show_recipes(category)),
 			action=("Edit recipe", lambda: self.recipe_form(category, recipe, detail_back=back)),
 		)
+		favorites = set(self.preferences.get("favorite_recipes", []))
+		key = recipe["file"].name
+
+		def toggle_pin():
+			if key in favorites:
+				favorites.remove(key)
+			else:
+				favorites.add(key)
+			if self.save_preferences(favorite_recipes=sorted(favorites)):
+				pin.configure(text="Unpin recipe" if key in favorites else "Pin recipe")
+			else:
+				favorites.symmetric_difference_update({key})
+
+		pin_border = tk.Frame(self.root, background=self.PIN_GOLD, padx=3, pady=3)
+		pin_border.pack(anchor="e", padx=18, pady=(0, 4))
+		pin = ttk.Button(pin_border, text="Unpin recipe" if key in favorites else "Pin recipe", command=toggle_pin)
+		pin.pack()
 		active_names = {item["name"].casefold() for item in self.categories}
 		categories = ", ".join(name for name in recipe["categories"] if name.casefold() in active_names) or "None"
 		ttk.Label(self.root, text=f"Categories: {categories}").pack(anchor="w", padx=20, pady=(0, 8))
-		self.thumbnail(self.root, recipe.get("image", "🍽️"), 100).pack(fill="x", padx=20, pady=(0, 14))
+		self.thumbnail(self.root, recipe.get("image"), 100).pack(fill="x", padx=20, pady=(0, 14))
 		factor = Fraction(1)
 		if recipe.get("yield"):
 			original, unit = recipe["yield"]
