@@ -2,19 +2,36 @@ import csv
 import hashlib
 import json
 import os
+import re
+from fractions import Fraction
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from urllib.parse import quote, unquote
 from uuid import uuid4
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageOps, ImageTk
 
 
 class RecipeLibrary:
 	COLORS = ("#e9a598", "#e8c66a", "#8ab6a0", "#9baed0", "#c49bc9")
 	IMAGE_EXTENSIONS = (".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp")
+	INLINE_TOKEN = re.compile(r"\[\[(recipe|measure):([^|\]\r\n]+)\|([^\]\r\n]*)\]\]")
+	# US customary volume units use milliliters as their base. Mass uses grams.
+	MEASUREMENT_UNITS = {
+		"tsp": ("volume", Fraction("4.92892159375")),
+		"tbsp": ("volume", Fraction("14.78676478125")),
+		"cup": ("volume", Fraction("236.5882365")),
+		"fl oz": ("volume", Fraction("29.5735295625")),
+		"mL": ("volume", Fraction(1)),
+		"L": ("volume", Fraction(1000)),
+		"g": ("mass", Fraction(1)),
+		"kg": ("mass", Fraction(1000)),
+		"oz": ("mass", Fraction("28.349523125")),
+		"lb": ("mass", Fraction("453.59237")),
+	}
 	ROOTDATA = Path(__file__).resolve().parent / "data"
 
 	def __init__(self, root):
@@ -79,7 +96,7 @@ class RecipeLibrary:
 			raise ValueError(f"Invalid recipe file: {recipe_file}")
 
 		header_lines = header.splitlines()
-		if (len(header_lines) != 3 or not header_lines[0].startswith("Recipe: ")
+		if (len(header_lines) not in (3, 4) or not header_lines[0].startswith("Recipe: ")
 				or not header_lines[2].startswith("Thumbnail: ")):
 			raise ValueError(f"Invalid recipe file header: {recipe_file}")
 
@@ -96,6 +113,16 @@ class RecipeLibrary:
 				or not isinstance(categories, list)
 				or any(not isinstance(item, str) or not item for item in categories)):
 			raise ValueError(f"Invalid recipe file header: {recipe_file}")
+		yield_info = None
+		if len(header_lines) == 4:
+			prefix = "Yield: "
+			if not header_lines[3].startswith(prefix):
+				raise ValueError(f"Invalid recipe yield: {recipe_file}")
+			yield_info = json.loads(header_lines[3][len(prefix):])
+			if (not isinstance(yield_info, list) or len(yield_info) != 2
+					or not all(isinstance(item, str) and item.strip() for item in yield_info)):
+				raise ValueError(f"Invalid recipe yield: {recipe_file}")
+			cls.positive_yield(yield_info[0])
 		image_path = cls.ROOTDATA / "images" / image_name
 		if not image_path.is_file():
 			raise FileNotFoundError(f"Recipe thumbnail not found: {image_path}")
@@ -106,6 +133,7 @@ class RecipeLibrary:
 			"image": image_path,
 			"ingredients": ingredients,
 			"steps": steps.rstrip("\n"),
+			"yield": yield_info,
 		}
 
 	@classmethod
@@ -136,12 +164,12 @@ class RecipeLibrary:
 				temporary.close()
 				staged.unlink(missing_ok=True)
 
-	def save_categories(self):
+	def save_categories(self, categories=None):
 		categories_file = self.ROOTDATA / "categories.txt"
 		try:
 			rows = StringIO(newline="")
 			writer = csv.writer(rows)
-			for category in self.categories:
+			for category in self.categories if categories is None else categories:
 				thumbnail = category["thumbnail"]
 				thumbnail_value = (
 					thumbnail.name if isinstance(thumbnail, Path) else f"emoji:{thumbnail or '📚'}"
@@ -161,42 +189,109 @@ class RecipeLibrary:
 		for child in self.root.winfo_children():
 			child.destroy()
 
-	def header(self, title, back=None):
+	def header(self, title, back=None, action=None):
 		bar = ttk.Frame(self.root, padding=(18, 14))
 		bar.pack(fill="x")
+		bar.columnconfigure(0, weight=1, uniform="header_sides")
+		bar.columnconfigure(2, weight=1, uniform="header_sides")
 		if back:
-			ttk.Button(bar, text="← Back", command=back).pack(side="left", padx=(0, 12))
-		ttk.Label(bar, text=title, font=("TkDefaultFont", 20, "bold")).pack(side="left")
+			ttk.Button(bar, text="← Back", command=back).grid(row=0, column=0, sticky="w")
+		if action:
+			label, command = action
+			ttk.Button(bar, text=label, command=command).grid(row=0, column=2, sticky="e")
+		ttk.Label(bar, text=title, font=("TkDefaultFont", 20, "bold"), justify="center").grid(
+			row=0, column=1, padx=12
+		)
 
 	def show_categories(self, scroll_to_end=False):
 		self.clear()
 		self.header("Chef's Recipe Library")
-		ttk.Button(self.root, text="All Recipes", command=self.show_recipes).pack(
-			anchor="w", padx=18, pady=(0, 8)
-		)
-		ttk.Label(self.root, text="Recipe categories", padding=(20, 0)).pack(anchor="w")
+		toolbar = ttk.Frame(self.root, padding=(18, 0))
+		toolbar.pack(fill="x")
+		ttk.Button(toolbar, text="All Recipes", command=self.show_recipes).pack(side="left")
 
 		footer = ttk.Frame(self.root, padding=18)
 		footer.pack(side="bottom", fill="x")
 		ttk.Button(footer, text="＋ Add category", command=self.add_category).pack(side="left")
 		ttk.Button(footer, text="＋ Add recipe", command=self.recipe_form).pack(side="right")
 
-		body, canvas = self.scrollable_list()
-
-		if not self.categories:
-			ttk.Label(body, text="No categories yet. Add one to get started.").pack(pady=25)
-		for category in self.categories:
-			row = ttk.Frame(body, padding=9, relief="groove")
-			row.pack(fill="x", pady=5)
-			self.thumbnail(row, category["thumbnail"], 44).pack(side="left", padx=(0, 12))
-			ttk.Button(row, text=category["name"].title(),
-					   command=lambda c=category: self.show_recipes(c)).pack(side="left", fill="x", expand=True)
-			ttk.Button(row, text="Edit", command=lambda c=category: self.edit_category(c)).pack(side="left", padx=4)
-			ttk.Button(row, text="Remove", command=lambda c=category: self.remove_category(c)).pack(side="left")
+		canvas = self.searchable_tiles("categories", [
+			(category["name"], category["thumbnail"], lambda item=category: self.show_recipes(item))
+			for category in self.categories
+		], "No categories yet. Add one to get started.")
 
 		if scroll_to_end:
 			canvas.update_idletasks()
 			canvas.yview_moveto(1.0)
+
+	def searchable_tiles(self, kind, entries, empty_text):
+		search = ttk.Frame(self.root, padding=(18, 8, 18, 0))
+		search.pack(fill="x")
+		ttk.Label(search, text=f"Search {kind}").pack(side="left", padx=(0, 8))
+		query = tk.StringVar(master=search)
+		field = ttk.Entry(search, textvariable=query)
+		field.pack(side="left", fill="x", expand=True)
+		body, canvas = self.scrollable_list()
+
+		def refresh(*_):
+			term = query.get().strip().casefold()
+			matches = [entry for entry in entries if term in entry[0].casefold()]
+			for child in body.winfo_children():
+				child.destroy()
+			if matches:
+				grid = ttk.Frame(body)
+				grid.pack(fill="x")
+				self.tile_grid(grid, matches)
+			else:
+				message = f"No matching {kind}." if term else empty_text
+				ttk.Label(body, text=message).pack(pady=25)
+			canvas.yview_moveto(0)
+
+		query.trace_add("write", refresh)
+		field.bind("<Escape>", lambda _event: query.set(""))
+		refresh()
+		return canvas
+
+	def tile_grid(self, body, entries):
+		thumbnail_size = 112
+		tiles = []
+		for name, thumbnail, command in entries:
+			options = {}
+			if isinstance(thumbnail, Path):
+				with Image.open(thumbnail) as image:
+					square = ImageOps.fit(ImageOps.exif_transpose(image), (thumbnail_size, thumbnail_size))
+				photo = ImageTk.PhotoImage(square, master=body)
+				options.update(image=photo, compound="top")
+			else:
+				photo = None
+				name = f"{thumbnail or '📷'}\n{name}"
+			tile = tk.Button(
+				body, text=name, command=command, wraplength=136, justify="center",
+				anchor="n" if photo else "center", padx=8, pady=8, **options,
+			)
+			tile.photo = photo
+			tiles.append(tile)
+
+		columns = 0
+
+		def layout(event):
+			nonlocal columns
+			new_columns = min(len(tiles), max(1, event.width // 172))
+			if new_columns == columns:
+				return
+			for column in range(columns):
+				body.columnconfigure(column, minsize=0, weight=0)
+			for column in range(new_columns):
+				body.columnconfigure(column, minsize=172)
+			for index, tile in enumerate(tiles):
+				row, column = divmod(index, new_columns)
+				body.rowconfigure(row, minsize=176)
+				tile.grid(row=row, column=column, sticky="nsew", padx=6, pady=6)
+			for row in range((len(tiles) + new_columns - 1) // new_columns, body.grid_size()[1]):
+				body.rowconfigure(row, minsize=0)
+			columns = new_columns
+
+		body.bind("<Configure>", layout, add="+")
 
 	def scrollable_list(self):
 		viewport = ttk.Frame(self.root, padding=(18, 8))
@@ -275,8 +370,9 @@ class RecipeLibrary:
 		)
 		image_entry = ttk.Entry(form, width=32)
 		image_entry.grid(row=1, column=1, sticky="ew", pady=5)
-		if category and isinstance(category["thumbnail"], Path):
-			image_entry.insert(0, category["thumbnail"].name)
+		if category:
+			thumbnail = category["thumbnail"]
+			image_entry.insert(0, thumbnail.name if isinstance(thumbnail, Path) else f"emoji:{thumbnail}")
 
 		def browse():
 			filename = self.browse_image(dialog)
@@ -302,6 +398,10 @@ class RecipeLibrary:
 			):
 				error_label.configure(text="That category already exists.")
 				return
+			if category and isinstance(category["thumbnail"], str) and image_name == f"emoji:{category['thumbnail']}":
+				result.append((name, category["thumbnail"]))
+				dialog.destroy()
+				return
 			if Path(image_name).name != image_name:
 				error_label.configure(text="Enter an image filename, not a path.")
 				return
@@ -313,9 +413,13 @@ class RecipeLibrary:
 			dialog.destroy()
 
 		actions = ttk.Frame(form)
-		actions.grid(row=3, column=0, columnspan=2, sticky="e", pady=(12, 0))
+		actions.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(12, 0))
 		ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
 		ttk.Button(actions, text="Save", command=submit).pack(side="right", padx=(0, 8))
+		if category:
+			ttk.Button(
+				actions, text="Remove category", command=lambda: self.remove_category(category, dialog)
+			).pack(side="left", padx=(0, 12))
 		form.columnconfigure(1, weight=1)
 		dialog.bind("<Return>", lambda _event: submit())
 		dialog.grab_set()
@@ -340,52 +444,68 @@ class RecipeLibrary:
 		if details is None:
 			return
 		name, image_path = details
-		current_name = category["name"]
-		current_thumbnail = category["thumbnail"]
-		category.update(name=name, thumbnail=image_path)
-		if not self.save_categories():
-			category.update(name=current_name, thumbnail=current_thumbnail)
-			return
-		self.show_categories()
+		updated = dict(category, name=name, thumbnail=image_path)
+		categories = self.categories.copy()
+		index = categories.index(category)
+		categories[index] = updated
+		if self.save_category_change(category["name"], name, categories):
+			self.categories = categories
+			self.show_recipes(updated)
 
-	def remove_category(self, category):
+	def remove_category(self, category, dialog=None):
 		name = category["name"]
+		parent = dialog if dialog else self.root
 		if not messagebox.askyesno(
 			"Remove category", f"Remove {name}? Its recipes will still be available in All Recipes.",
-			parent=self.root,
+			parent=parent,
 		):
 			return
 
+		categories = self.categories.copy()
+		categories.remove(category)
+		if self.save_category_change(name, None, categories, parent):
+			self.categories = categories
+			if dialog:
+				dialog.destroy()
+			self.show_categories()
+
+	def save_category_change(self, old_name, new_name, categories, parent=None):
+		if old_name == new_name:
+			return self.save_categories(categories)
+
+		old_key = old_name.casefold()
+		new_key = new_name.casefold() if new_name is not None else None
 		changed_files = []
-		saved = False
 		try:
-			for recipe in self.load_category_recipes(name):
+			for recipe in self.load_category_recipes(old_name):
+				updated_names = []
+				for name in recipe["categories"]:
+					key = name.casefold()
+					if key == old_key or key == new_key:
+						if new_name is not None and new_name not in updated_names:
+							updated_names.append(new_name)
+					else:
+						updated_names.append(name)
+
 				path = recipe["file"]
 				original = path.read_bytes()
 				lines = original.splitlines(keepends=True)
 				ending = b"\r\n" if lines[1].endswith(b"\r\n") else b"\n"
-				remaining = [item for item in recipe["categories"] if item.casefold() != name.casefold()]
-				lines[1] = f"Categories: {json.dumps(remaining)}".encode("utf-8") + ending
+				lines[1] = f"Categories: {json.dumps(updated_names)}".encode("utf-8") + ending
 				self.replace_file(path, b"".join(lines))
 				changed_files.append((path, original))
 
-			index = self.categories.index(category)
-			self.categories.pop(index)
-			saved = self.save_categories()
-			if not saved:
-				self.categories.insert(index, category)
+			if self.save_categories(categories):
+				return True
 		except (OSError, ValueError) as error:
-			messagebox.showerror("Could not remove category", str(error), parent=self.root)
-
-		if saved:
-			self.show_categories()
-			return
+			messagebox.showerror("Could not update category", str(error), parent=parent or self.root)
 
 		for path, original in reversed(changed_files):
 			try:
 				self.replace_file(path, original)
 			except OSError as error:
-				messagebox.showerror("Could not restore recipe categories", str(error), parent=self.root)
+				messagebox.showerror("Could not restore recipe categories", str(error), parent=parent or self.root)
+		return False
 
 	def show_recipes(self, category=None):
 		try:
@@ -397,39 +517,31 @@ class RecipeLibrary:
 		if category:
 			category["recipes"] = recipes
 		self.clear()
-		self.header(category["name"].title() if category else "All Recipes", self.show_categories)
+		edit = ("Edit category", lambda: self.edit_category(category)) if category else None
+		self.header(category["name"].title() if category else "All Recipes", self.show_categories, action=edit)
 		ttk.Button(self.root, text="＋ Add recipe", command=lambda: self.recipe_form(
 			category, return_to=lambda: self.show_recipes(category)
 		), padding=8).pack(side="bottom", anchor="e", padx=20, pady=16)
-		body, _ = self.scrollable_list()
-		if not recipes:
-			text = "No recipes in this category yet." if category else "No recipes yet."
-			ttk.Label(body, text=text).pack(pady=25)
-		for recipe in recipes:
-			row = ttk.Frame(body, padding=9, relief="groove")
-			row.pack(fill="x", pady=5)
-			self.thumbnail(row, recipe["image"], 50).pack(side="left", padx=(0, 12))
-			ttk.Button(row, text=recipe["name"], command=lambda r=recipe: self.show_recipe(category, r)).pack(
-				side="left", fill="x", expand=True
-			)
-			ttk.Button(row, text="Remove", command=lambda r=recipe: self.remove_recipe(category, r)).pack(
-				side="right", padx=(8, 0)
-			)
-			ttk.Button(row, text="Edit", command=lambda r=recipe: self.recipe_form(category, r)).pack(
-				side="right", padx=(8, 0)
-			)
+		empty_text = "No recipes in this category yet." if category else "No recipes yet."
+		self.searchable_tiles("recipes", [
+			(recipe["name"], recipe["image"], lambda item=recipe: self.show_recipe(category, item))
+			for recipe in recipes
+		], empty_text)
 
-	def remove_recipe(self, category, recipe):
-		if not messagebox.askyesno("Remove recipe", f"Delete {recipe['name']} from All Recipes and every category?", parent=self.root):
+	def delete_recipe(self, category, recipe, return_to=None):
+		if not messagebox.askyesno("Delete recipe", f"Delete {recipe['name']} from All Recipes and every category?", parent=self.root):
 			return
 
 		try:
 			recipe["file"].unlink(missing_ok=True)
 		except OSError as error:
-			messagebox.showerror("Could not remove recipe", str(error), parent=self.root)
+			messagebox.showerror("Could not delete recipe", str(error), parent=self.root)
 			return
 
-		self.show_recipes(category)
+		if return_to:
+			return_to()
+		else:
+			self.show_recipes(category)
 
 	@staticmethod
 	def is_valid_recipe_name(title):
@@ -474,10 +586,11 @@ class RecipeLibrary:
 			return False
 
 		recipes_dir = self.ROOTDATA / "recipes"
+		yield_header = f"Yield: {json.dumps(recipe['yield'])}\n" if recipe.get("yield") else ""
 		content = (
 			f"Recipe: {title}\n"
 			f"Categories: {json.dumps(recipe['categories'], ensure_ascii=False)}\n"
-			f"Thumbnail: {image_name}\n\n"
+			f"Thumbnail: {image_name}\n{yield_header}\n"
 			f"Ingredients:\n{recipe['ingredients']}\n\n"
 			f"Steps:\n{recipe['steps']}\n"
 		)
@@ -491,13 +604,8 @@ class RecipeLibrary:
 				if other["name"].casefold() == title.casefold():
 					raise ValueError("A recipe with that name already exists.")
 
-			# Edits use the same file even when the title or categories change.
-			if original:
-				recipe_file = original["file"]
-			else:
-				recipe_file = recipes_dir / f"{title}.txt"
-				if recipe_file.exists():
-					recipe_file = recipes_dir / f"{uuid4().hex}.txt"
+			# Links use the filename as a stable ID. Never reuse an old title-based filename.
+			recipe_file = original["file"] if original else recipes_dir / f"{uuid4().hex}.txt"
 
 			if original:
 				self.replace_file(recipe_file, content.encode("utf-8"))
@@ -515,14 +623,153 @@ class RecipeLibrary:
 			return False
 		return True
 
-	def recipe_form(self, category=None, recipe=None, return_to=None):
+	def insert_recipe_link(self, editor, current_recipe):
+		try:
+			recipes = self.load_category_recipes()
+		except (OSError, ValueError) as error:
+			messagebox.showerror("Could not load recipes", str(error), parent=self.root)
+			return
+		choices = sorted(
+			(recipe for recipe in recipes if not current_recipe or recipe["file"] != current_recipe["file"]),
+			key=lambda recipe: recipe["name"].casefold(),
+		)
+		if not choices:
+			messagebox.showinfo("No recipes to link", "Save another recipe before linking to it.", parent=self.root)
+			return
+
+		dialog = tk.Toplevel(self.root)
+		dialog.title("Insert recipe link")
+		dialog.transient(self.root)
+		body = ttk.Frame(dialog, padding=16)
+		body.pack(fill="both", expand=True)
+		items = tk.Listbox(body, width=42, height=min(len(choices), 12), exportselection=False)
+		scrollbar = ttk.Scrollbar(body, orient="vertical", command=items.yview)
+		items.configure(yscrollcommand=scrollbar.set)
+		scrollbar.pack(side="right", fill="y")
+		items.pack(side="left", fill="both", expand=True)
+		for recipe in choices:
+			items.insert("end", recipe["name"])
+		items.selection_set(0)
+
+		def insert(_event=None):
+			selected = items.curselection()
+			if selected:
+				recipe = choices[selected[0]]
+				filename = quote(recipe["file"].name, safe="")
+				label = quote(recipe["name"], safe=" ")
+				editor.insert("insert", f"[[recipe:{filename}|{label}]]")
+				dialog.destroy()
+				editor.focus_set()
+				editor.see("insert")
+
+		actions = ttk.Frame(dialog, padding=(16, 0, 16, 16))
+		actions.pack(fill="x")
+		ttk.Button(actions, text="Insert link", command=insert).pack(side="right")
+		ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right", padx=(0, 8))
+		items.bind("<Double-Button-1>", insert)
+		dialog.bind("<Return>", insert)
+		dialog.bind("<Escape>", lambda _event: dialog.destroy())
+		dialog.grab_set()
+		items.focus_set()
+
+	@staticmethod
+	def parse_measurement(value):
+		value = value.strip()
+		if len(value) > 32 or not re.fullmatch(r"(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)|(?:[0-9]+ +)?[0-9]+/[0-9]+)", value):
+			raise ValueError("Enter an amount like 2, 0.5, 1/2, or 1 1/2.")
+		return sum(map(Fraction, value.split()), Fraction(0))
+
+	@classmethod
+	def positive_yield(cls, value):
+		try:
+			amount = cls.parse_measurement(value)
+		except ZeroDivisionError as error:
+			raise ValueError("A fraction denominator must be greater than zero.") from error
+		if amount <= 0:
+			raise ValueError("Yield must be greater than zero.")
+		return amount
+
+	@staticmethod
+	def scaled_amount(amount):
+		whole, remainder = divmod(amount.numerator, amount.denominator)
+		if not remainder:
+			return str(whole)
+		if amount.denominator in (2, 3, 4, 8, 16):
+			fraction = f"{remainder}/{amount.denominator}"
+			return f"{whole} {fraction}" if whole else fraction
+		return f"{float(amount):.4g}"
+
+	def ingredients_need_review(self, ingredients):
+		for line in ingredients.splitlines():
+			if not line.strip():
+				continue
+			measurements = [match for match in self.INLINE_TOKEN.finditer(line) if match[1] == "measure"]
+			if not measurements:
+				return True
+			for match in measurements:
+				if self.render_measurement(match[2], match[3])[1] is None:
+					return True
+			plain = self.INLINE_TOKEN.sub("", line)
+			if re.search(r"\d|[¼½¾⅓⅔⅛]|\b(?:pinch|dash|handful|to taste|as needed)\b", plain, re.I):
+				return True
+		return False
+
+	def measurement_equivalents(self, amount, unit):
+		group, factor = self.MEASUREMENT_UNITS[unit]
+		return [
+			f"{format(float(amount * factor / target_factor), '.1f').removesuffix('.0')} {target}"
+			for target, (target_group, target_factor) in self.MEASUREMENT_UNITS.items()
+			if target_group == group and target != unit
+		]
+
+	def insert_measurement(self, editor):
+		dialog = tk.Toplevel(self.root)
+		dialog.title("Insert measurement")
+		dialog.transient(self.root)
+		form = ttk.Frame(dialog, padding=16)
+		form.pack(fill="both", expand=True)
+		ttk.Label(form, text="Amount").grid(row=0, column=0, sticky="w", padx=(0, 8))
+		amount = ttk.Entry(form, width=16)
+		amount.grid(row=0, column=1, sticky="ew")
+		ttk.Label(form, text="Unit").grid(row=1, column=0, sticky="w", pady=8)
+		unit = ttk.Combobox(form, values=list(self.MEASUREMENT_UNITS), state="readonly", width=14)
+		unit.grid(row=1, column=1, sticky="ew", pady=8)
+		unit.set("cup")
+		error = ttk.Label(form, foreground="#b00020")
+		error.grid(row=2, column=0, columnspan=2, sticky="w")
+
+		def insert(_event=None):
+			value = amount.get().strip()
+			try:
+				self.parse_measurement(value)
+			except (ValueError, ZeroDivisionError):
+				error.configure(text="Enter a number like 0.5, 1/2, or 1 1/2.")
+				return
+			editor.insert("insert", f"[[measure:{value}|{unit.get()}]]")
+			dialog.destroy()
+			editor.focus_set()
+			editor.see("insert")
+
+		actions = ttk.Frame(form)
+		actions.grid(row=3, column=0, columnspan=2, sticky="e", pady=(12, 0))
+		ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="left", padx=(0, 8))
+		ttk.Button(actions, text="Insert", command=insert).pack(side="left")
+		dialog.bind("<Return>", insert)
+		dialog.bind("<Escape>", lambda _event: dialog.destroy())
+		dialog.grab_set()
+		amount.focus_set()
+
+	def recipe_form(self, category=None, recipe=None, return_to=None, detail_back=None):
 		try:
 			image_files = self.load_image_files()
 		except OSError as error:
 			messagebox.showerror("Could not load images", str(error), parent=self.root)
 			return
 		editing = recipe is not None
-		back = return_to or (lambda: self.show_recipes(category) if category else self.show_categories())
+		if editing:
+			back = lambda: self.show_recipe(category, recipe, back=detail_back)
+		else:
+			back = return_to or (lambda: self.show_recipes(category) if category else self.show_categories())
 		self.clear()
 		self.header("Edit recipe" if editing else "Add recipe", back)
 		form = ttk.Frame(self.root, padding=20)
@@ -580,12 +827,37 @@ class RecipeLibrary:
 		ttk.Label(form, text="Steps (one per line)").grid(row=4, column=0, sticky="nw", pady=5)
 		steps = tk.Text(form, height=9, wrap="word")
 		steps.grid(row=4, column=1, sticky="nsew", pady=5)
+		for row, editor in ((3, ingredients), (4, steps)):
+			tools = ttk.Frame(form)
+			tools.grid(row=row, column=2, sticky="nw", padx=(8, 0), pady=5)
+			ttk.Button(
+				tools, text="Insert recipe link…",
+				command=lambda field=editor: self.insert_recipe_link(field, recipe),
+			).pack(fill="x")
+			if editor is ingredients:
+				ttk.Button(tools, text="Insert measurement…", command=lambda: self.insert_measurement(ingredients)).pack(
+					fill="x", pady=(5, 0)
+				)
+
 		if recipe:
 			ingredients.insert("1.0", recipe["ingredients"])
 			steps.insert("1.0", recipe["steps"])
 		form.columnconfigure(1, weight=1)
 		form.rowconfigure(3, weight=1)
 		form.rowconfigure(4, weight=2)
+
+		ttk.Label(form, text="Recipe yield (optional)").grid(row=5, column=0, sticky="w", pady=5)
+		yield_fields = ttk.Frame(form)
+		yield_fields.grid(row=5, column=1, columnspan=2, sticky="w")
+		yield_amount = ttk.Entry(yield_fields, width=9)
+		yield_amount.pack(side="left")
+		yield_unit = ttk.Entry(yield_fields, width=18)
+		yield_unit.pack(side="left", padx=(6, 8))
+		ttk.Label(yield_fields, text="e.g. 1 cup or 4 servings").pack(side="left")
+		if recipe and recipe.get("yield"):
+			amount, unit = recipe["yield"]
+			yield_amount.insert(0, amount)
+			yield_unit.insert(0, unit)
 
 		def save():
 			title = name.get().strip()
@@ -599,7 +871,19 @@ class RecipeLibrary:
 					parent=self.root,
 				)
 				return
+			amount, unit = yield_amount.get().strip(), yield_unit.get().strip()
+			yield_info = None
+			if amount or unit:
+				try:
+					self.positive_yield(amount)
+					if not unit:
+						raise ValueError("Enter a yield unit like cups or servings.")
+				except (ValueError, ZeroDivisionError) as error:
+					messagebox.showerror("Invalid recipe yield", str(error), parent=self.root)
+					return
+				yield_info = [amount, unit]
 			updated_recipe = {
+				"yield": yield_info,
 				"name": title,
 				"categories": [category_names[index] for index in category_list.curselection()],
 				"image": image_path,
@@ -607,40 +891,148 @@ class RecipeLibrary:
 				"steps": steps.get("1.0", "end-1c").strip(),
 			}
 			if self.write_recipe_file(updated_recipe, original=recipe):
-				if return_to:
+				if editing:
+					self.show_recipe(category, self.load_recipe_file(recipe["file"]), back=detail_back)
+				elif return_to:
 					return_to()
 				else:
 					self.show_recipes(category)
 
 		actions = ttk.Frame(self.root, padding=(20, 0, 20, 18))
-		actions.pack(fill="x")
+		actions.pack(side="bottom", fill="x", before=form)
 		ttk.Button(actions, text="Save" if editing else "Add", command=save).pack(
 			side="right", padx=(8, 0)
 		)
 		ttk.Button(actions, text="Cancel", command=back).pack(side="right")
+		if editing:
+			ttk.Button(actions, text="Delete recipe", command=lambda: self.delete_recipe(category, recipe, return_to=detail_back)).pack(side="left")
 		name.focus_set()
 
-	def show_recipe(self, category, recipe):
+	def show_recipe(self, category, recipe, back=None, target_yield=None):
 		self.clear()
-		self.header(recipe["name"], lambda: self.show_recipes(category))
+		self.header(
+			recipe["name"], back or (lambda: self.show_recipes(category)),
+			action=("Edit recipe", lambda: self.recipe_form(category, recipe, detail_back=back)),
+		)
 		active_names = {item["name"].casefold() for item in self.categories}
 		categories = ", ".join(name for name in recipe["categories"] if name.casefold() in active_names) or "None"
 		ttk.Label(self.root, text=f"Categories: {categories}").pack(anchor="w", padx=20, pady=(0, 8))
 		self.thumbnail(self.root, recipe.get("image", "🍽️"), 100).pack(fill="x", padx=20, pady=(0, 14))
+		factor = Fraction(1)
+		if recipe.get("yield"):
+			original, unit = recipe["yield"]
+			current = target_yield or original
+			factor = self.positive_yield(current) / self.positive_yield(original)
+			controls = ttk.Frame(self.root, padding=(20, 0, 20, 8))
+			controls.pack(fill="x")
+			ttk.Label(controls, text=f"Original yield: {original} {unit}").pack(side="left", padx=(0, 12))
+			ttk.Label(controls, text="Make").pack(side="left")
+			entry = ttk.Entry(controls, width=9)
+			entry.insert(0, current)
+			entry.pack(side="left", padx=5)
+			ttk.Label(controls, text=unit).pack(side="left", padx=(0, 8))
+
+			def scale(_event=None):
+				value = entry.get().strip()
+				try:
+					self.positive_yield(value)
+				except (ValueError, ZeroDivisionError) as error:
+					messagebox.showerror("Invalid recipe yield", str(error), parent=self.root)
+					return
+				self.show_recipe(category, recipe, back=back, target_yield=value)
+
+			ttk.Button(controls, text="Scale", command=scale).pack(side="left")
+			entry.bind("<Return>", scale)
+			if factor != 1:
+				ttk.Button(controls, text="Reset", command=lambda: self.show_recipe(category, recipe, back=back)).pack(
+					side="left", padx=(8, 0)
+				)
+				warning = "Cooking times and temperatures stay as written. Review pan size and whether to cook in batches."
+				if self.ingredients_need_review(recipe["ingredients"]):
+					warning = "Some ingredient amounts are plain text, such as a pinch or a typed quantity. Adjust those by hand. " + warning
+				if any(match[1] == "recipe" for match in self.INLINE_TOKEN.finditer(recipe["ingredients"] + recipe["steps"])):
+					warning += " Scale linked recipes separately."
+				ttk.Label(self.root, text=warning, wraplength=560, justify="left").pack(anchor="w", padx=20, pady=(0, 8))
+		else:
+			ttk.Label(self.root, text="Set a recipe yield in Edit recipe to scale the ingredients.").pack(
+				anchor="w", padx=20, pady=(0, 8)
+			)
+
 		split = ttk.Panedwindow(self.root, orient="horizontal")
 		split.pack(fill="both", expand=True, padx=20, pady=(0, 20))
 		left = ttk.LabelFrame(split, text="Ingredients", padding=12)
 		right = ttk.LabelFrame(split, text="Steps", padding=12)
 		split.add(left, weight=1)
 		split.add(right, weight=2)
-		self.readonly_text(left, recipe.get("ingredients", ""))
-		self.readonly_text(right, recipe.get("steps", ""))
+		def return_to_recipe():
+			self.open_linked_recipe(category, recipe["file"], back, target_yield=target_yield)
 
-	@staticmethod
-	def readonly_text(parent, value):
+		self.readonly_text(left, recipe.get("ingredients", ""), return_to_recipe, factor=factor)
+		self.readonly_text(right, recipe.get("steps", ""), return_to_recipe, factor=factor)
+
+	def open_linked_recipe(self, category, path, back, target_yield=None):
+		try:
+			recipe = self.load_recipe_file(path)
+		except (OSError, ValueError):
+			messagebox.showerror("Recipe unavailable", "This recipe could not be opened.", parent=self.root)
+			if back:
+				back()
+			return
+		self.show_recipe(category, recipe, back=back, target_yield=target_yield)
+
+	def render_recipe_link(self, filename, label, return_to_recipe):
+		filename, label = unquote(filename), unquote(label)
+		if Path(filename).name == filename and Path(filename).suffix == ".txt":
+			path = self.ROOTDATA / "recipes" / filename
+			try:
+				target = self.load_recipe_file(path)
+			except (OSError, ValueError):
+				pass
+			else:
+				return target["name"], lambda: self.open_linked_recipe(None, path, return_to_recipe)
+		return f"{label or 'Recipe'} (unavailable)", None
+
+	def render_measurement(self, value, unit, factor=Fraction(1)):
+		label = f"{value} {unit}"
+		try:
+			amount = self.parse_measurement(value) * factor
+			equivalents = self.measurement_equivalents(amount, unit)
+		except (ValueError, ZeroDivisionError, KeyError):
+			return label, None
+
+		if factor != 1:
+			label = f"{self.scaled_amount(amount)} {unit}"
+
+		def show_equivalents():
+			messagebox.showinfo(
+				"Measurement conversions", f"{label} is approximately:\n\n" + "\n".join(equivalents),
+				parent=self.root,
+			)
+
+		return label, show_equivalents
+
+	def readonly_text(self, parent, value, return_to_recipe, factor=Fraction(1)):
 		widget = tk.Text(parent, wrap="word", relief="flat", padx=5, pady=5)
 		widget.pack(fill="both", expand=True)
-		widget.insert("1.0", value or "—")
+		position = 0
+		for index, match in enumerate(self.INLINE_TOKEN.finditer(value)):
+			widget.insert("end", value[position:match.start()])
+			kind, first, second = match.groups()
+			if kind == "recipe":
+				label, action = self.render_recipe_link(first, second, return_to_recipe)
+			else:
+				label, action = self.render_measurement(first, second, factor=factor)
+			if action:
+				tag = f"inline_link_{index}"
+				widget.insert("end", label, tag)
+				widget.tag_configure(tag, foreground="#1759a8", underline=True)
+				widget.tag_bind(tag, "<Enter>", lambda _event: widget.configure(cursor="hand2"))
+				widget.tag_bind(tag, "<Leave>", lambda _event: widget.configure(cursor=""))
+				widget.tag_bind(tag, "<Button-1>", lambda _event, callback=action: callback())
+			else:
+				widget.insert("end", label)
+			position = match.end()
+		widget.insert("end", value[position:] if value else "—")
 		widget.configure(state="disabled")
 
 
