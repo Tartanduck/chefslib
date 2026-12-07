@@ -16,7 +16,6 @@ from PIL import Image, ImageOps, ImageTk
 
 
 class RecipeLibrary:
-	COLORS = ("#e9a598", "#e8c66a", "#8ab6a0", "#9baed0", "#c49bc9")
 	IMAGE_EXTENSIONS = (".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp")
 	INLINE_TOKEN = re.compile(r"\[\[(recipe|measure):([^|\]\r\n]+)\|([^\]\r\n]*)\]\]")
 	# US customary volume units use milliliters as their base. Mass uses grams.
@@ -68,7 +67,6 @@ class RecipeLibrary:
 				categories.append({
 					"name": name,
 					"thumbnail": thumbnail,
-					"recipes": cls.load_category_recipes(name),
 				})
 		return categories
 
@@ -432,7 +430,7 @@ class RecipeLibrary:
 		if details is None:
 			return
 		name, image_path = details
-		category = {"name": name, "thumbnail": image_path, "recipes": []}
+		category = {"name": name, "thumbnail": image_path}
 		self.categories.append(category)
 		if not self.save_categories():
 			self.categories.remove(category)
@@ -514,8 +512,6 @@ class RecipeLibrary:
 			messagebox.showerror("Could not load recipes", str(error), parent=self.root)
 			return
 
-		if category:
-			category["recipes"] = recipes
 		self.clear()
 		edit = ("Edit category", lambda: self.edit_category(category)) if category else None
 		self.header(category["name"].title() if category else "All Recipes", self.show_categories, action=edit)
